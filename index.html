@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f7f7f6" />
+    <title>Gaussian Splatting viewer</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./styles.css" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;800&display=swap" rel="stylesheet" />
+  </head>
+  <body>
+    <main class="page-shell">
+      <section class="viewer-card" aria-labelledby="page-title">
+        <header class="viewer-header">
+          <h1 id="page-title">Gaussian Splatting Viewer</h1>
+        </header>
+
+        <div class="viewer-stage" id="viewer-stage">
+          <canvas
+            id="gaussian-viewer"
+            aria-label="Interactive 4D Gaussian viewer"
+            tabindex="0"
+          ></canvas>
+
+          <div class="viewer-loading" id="viewer-loading" role="status" aria-live="polite">
+            <div class="loading-card">
+              <span class="loading-spinner" aria-hidden="true"></span>
+              <span class="loading-label">Loading...</span>
+              <progress id="loading-progress" max="50" aria-label="Scene loading progress"></progress>
+              <span class="loading-detail" id="loading-detail">Starting viewer</span>
+            </div>
+          </div>
+
+          <div class="viewer-message" id="viewer-message" hidden></div>
+        </div>
+
+        <section class="scene-selector" aria-labelledby="selected-scene-name">
+          <div class="scene-name" id="selected-scene-name">Apple</div>
+          <div class="scene-thumbnails" id="scene-thumbnails"></div>
+        </section>
+
+        <footer class="references">
+          <span>References:</span>
+          <a href="https://github.com/ArthurBrussee/brush" target="_blank" rel="noreferrer">Brush</a>
+          <span aria-hidden="true">·</span>
+          <a
+            href="https://research.nvidia.com/labs/amri/projects/world-from-motion/"
+            target="_blank"
+            rel="noreferrer"
+          >World from Motion</a>
+        </footer>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js?v=pages-layout-1"></script>
+  </body>
+</html>

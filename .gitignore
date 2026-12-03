@@ -1,0 +1,8 @@
+# Scene binaries are distributed as Release assets.
+/data/
+/_site/
+/release-assets/
+*.orig
+__pycache__/
+*.pyc
+.DS_Store

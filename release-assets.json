@@ -1,0 +1,14 @@
+{
+  "repository": "BuggingCat/4dgs_viewer",
+  "tag": "viewer-assets-v1",
+  "assets": {
+    "apple": {
+      "file": "apple.zip",
+      "sha256": "27cf8c0936aef906356812582b7975d27af1b3b759e9f49f41272e8fb1052100"
+    },
+    "girl1": {
+      "file": "girl1.zip",
+      "sha256": "88cfd9198ff1a430a50ec616ba1f5dfceab9f6a429355e14fc363f854fc63131"
+    }
+  }
+}

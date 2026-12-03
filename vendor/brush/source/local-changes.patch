@@ -1,0 +1,1378 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 45db99d..dd3a5ee 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1100,6 +1100,7 @@ dependencies = [
+  "rand 0.10.4",
+  "rrfd",
+  "serde",
++ "serde_json",
+  "tokio",
+  "tokio-stream",
+  "tracing",
+@@ -1437,6 +1438,7 @@ dependencies = [
+  "reqwest",
+  "rrfd",
+  "serde",
++ "serde_json",
+  "thiserror 2.0.21",
+  "tokio",
+  "tokio-stream",
+diff --git a/apps/brush-app/Cargo.toml b/apps/brush-app/Cargo.toml
+index d1ab379..2784f15 100644
+--- a/apps/brush-app/Cargo.toml
++++ b/apps/brush-app/Cargo.toml
+@@ -45,6 +45,7 @@ tracing-tracy = { workspace = true, optional = true }
+ 
+ 
+ serde.workspace = true
++serde_json.workspace = true
+ burn.workspace = true
+ burn-wgpu.workspace = true
+ glam.workspace = true
+diff --git a/apps/brush-app/src/ui/app.rs b/apps/brush-app/src/ui/app.rs
+index 0fe4595..a31b310 100644
+--- a/apps/brush-app/src/ui/app.rs
++++ b/apps/brush-app/src/ui/app.rs
+@@ -208,6 +208,19 @@ impl App {
+             .as_ref()
+             .expect("Must use wgpu to render UI.");
+ 
++        #[cfg(target_arch = "wasm32")]
++        let context = {
++            let device = brush_process::burn_init_device(
++                state.adapter.clone(),
++                state.device.clone(),
++                state.queue.clone(),
++            );
++            log::info!(
++                "Gaussian compute and UI share one WebGPU device; GPU buffer display enabled"
++            );
++            std::sync::Arc::new(UiProcess::with_device(cc.egui_ctx.clone(), device))
++        };
++        #[cfg(not(target_arch = "wasm32"))]
+         let context = std::sync::Arc::new(UiProcess::new(cc.egui_ctx.clone()));
+ 
+         if let Some(process) = init_process {
+diff --git a/apps/brush-app/src/ui/camera_controls.rs b/apps/brush-app/src/ui/camera_controls.rs
+index 25a6148..82d0d17 100644
+--- a/apps/brush-app/src/ui/camera_controls.rs
++++ b/apps/brush-app/src/ui/camera_controls.rs
+@@ -19,6 +19,7 @@ pub struct CameraController {
+     pub position: Vec3,
+     pub rotation: Quat,
+     pub focus_distance: f32,
++    pub orbit_up: Option<Vec3>,
+     pub settings: CameraSettings,
+     /// World-unit size of the loaded scene; fly speed scales with it so a
+     /// room and a city block both take about as long to cross.
+@@ -112,6 +113,7 @@ impl CameraController {
+             position,
+             rotation,
+             focus_distance: 2.5,
++            orbit_up: None,
+             settings,
+             scene_scale: 1.0,
+             model_transform_velocity: 0.0,
+@@ -164,8 +166,10 @@ impl CameraController {
+                 ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+             } else if ui.input(|r| r.key_down(egui::Key::Space)) {
+                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
++            } else if response.is_pointer_button_down_on() {
++                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+             } else {
+-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
++                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+             }
+         }
+ 
+@@ -211,18 +215,29 @@ impl CameraController {
+             let delta_yaw = mouse_delta.x * mouselook_speed;
+             let delta_pitch = mouse_delta.y * mouselook_speed;
+             self.orbit_velocity = glam::vec2(delta_yaw, delta_pitch);
+-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
++            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+         }
+ 
+-        (self.position, self.rotation) = smooth_orbit(
+-            self.position,
+-            self.rotation,
++        // Scene up is mapped into Brush's canonical -Y orbit coordinates.
++        let orbit_frame = self.orbit_up.map_or(Quat::IDENTITY, |up| {
++            Quat::from_rotation_arc(up, Vec3::NEG_Y)
++        });
++        let mut orbit_clamping = self.settings.clamping.clone();
++        if self.orbit_up.is_some() {
++            orbit_clamping.min_pitch = Some(orbit_clamping.min_pitch.unwrap_or(-89.0).max(-89.0));
++            orbit_clamping.max_pitch = Some(orbit_clamping.max_pitch.unwrap_or(89.0).min(89.0));
++        }
++        let (position, rotation) = smooth_orbit(
++            orbit_frame * self.position,
++            orbit_frame * self.rotation,
+             self.orbit_velocity.x,
+             self.orbit_velocity.y,
+-            &self.settings.clamping,
++            &orbit_clamping,
+             delta_time,
+             self.focus_distance,
+         );
++        self.position = orbit_frame.conjugate() * position;
++        self.rotation = (orbit_frame.conjugate() * rotation).normalize();
+ 
+         let fly_moment_lambda = 0.8;
+ 
+diff --git a/apps/brush-app/src/ui/log_panel.rs b/apps/brush-app/src/ui/log_panel.rs
+index 8d46987..6d32ae1 100644
+--- a/apps/brush-app/src/ui/log_panel.rs
++++ b/apps/brush-app/src/ui/log_panel.rs
+@@ -105,7 +105,8 @@ impl AppPane for LogPanel {
+     fn is_visible(&self, process: &UiProcess) -> bool {
+         // Hidden until something interesting is happening — keeps the default
+         // landing layout focused on Stats / Settings.
+-        process.is_loading() || process.is_training()
++        !matches!(process.ui_mode(), crate::ui::UiMode::EmbeddedViewer)
++            && (process.is_loading() || process.is_training())
+     }
+ 
+     fn ui(&mut self, ui: &mut egui::Ui, _process: &UiProcess) {
+diff --git a/apps/brush-app/src/ui/scene.rs b/apps/brush-app/src/ui/scene.rs
+index f741fdf..eb66ec3 100644
+--- a/apps/brush-app/src/ui/scene.rs
++++ b/apps/brush-app/src/ui/scene.rs
+@@ -1,5 +1,5 @@
+ use brush_process::DataSource;
+-use brush_process::{create_process, message::ProcessMessage};
++use brush_process::{create_process_with_device, message::ProcessMessage};
+ use brush_render::camera::{focal_to_fov, fov_to_focal};
+ use core::f32;
+ use eframe::egui_wgpu::RenderState;
+@@ -222,48 +222,69 @@ impl ScenePanel {
+ 
+     #[allow(clippy::unused_self)]
+     fn start_loading(&self, source: DataSource, process: &UiProcess) {
+-        process.connect_to_process(create_process(source, {
+-            let settings = self.settings_popup.clone().unwrap();
+-            async move |initial| {
+-                let fut = settings.lock().unwrap().start_pick(initial);
+-                Some(fut.await)
+-            }
+-        }));
++        process.connect_to_process(create_process_with_device(
++            source,
++            process.compute_device(),
++            {
++                let settings = self.settings_popup.clone().unwrap();
++                async move |initial| {
++                    let fut = settings.lock().unwrap().start_pick(initial);
++                    Some(fut.await)
++                }
++            },
++        ));
+     }
+ 
+     fn draw_play_pause(&mut self, ui: &egui::Ui, rect: Rect) {
+-        // Only show play/pause if we have a multi-frame sequence that's fully loaded
+-        if self.frame_count > 1 {
+-            let id = ui.auto_id_with("play_pause_button");
+-            egui::Area::new(id)
+-                .order(egui::Order::Foreground)
+-                .fixed_pos(egui::pos2(rect.max.x - 40.0, rect.min.y + 6.0))
+-                .show(ui.ctx(), |ui| {
+-                    let bg_color = if self.paused {
+-                        egui::Color32::from_rgba_premultiplied(0, 0, 0, 64)
+-                    } else {
+-                        egui::Color32::from_rgba_premultiplied(30, 80, 200, 120)
+-                    };
+-
+-                    Frame::new()
+-                        .fill(bg_color)
+-                        .corner_radius(egui::CornerRadius::same(16))
+-                        .inner_margin(egui::Margin::same(4))
+-                        .show(ui, |ui| {
+-                            let icon = if self.paused { "\u{25B6}" } else { "\u{23F8}" };
+-                            let mut button =
+-                                Button::new(RichText::new(icon).size(18.0).color(Color32::WHITE));
++        if self.frame_count <= 1 {
++            return;
++        }
+ 
+-                            if !self.paused {
+-                                button = button.fill(egui::Color32::from_rgb(60, 120, 220));
+-                            }
++        let button_pos = egui::pos2(rect.max.x - 58.0, rect.min.y + 14.0);
++        let button_rect = Rect::from_min_size(button_pos, egui::vec2(44.0, 44.0));
++        let pointer_in_button = ui
++            .ctx()
++            .pointer_hover_pos()
++            .is_some_and(|pos| button_rect.contains(pos));
++        let id = ui.auto_id_with("play_pause_button");
++        let visibility = ui.ctx().animate_bool(id.with("visible"), pointer_in_button);
+ 
+-                            if ui.add(button).clicked() {
+-                                self.paused = !self.paused;
+-                            }
+-                        });
+-                });
++        if visibility <= 0.01 {
++            return;
+         }
++
++        egui::Area::new(id)
++            .order(egui::Order::Foreground)
++            .fixed_pos(button_pos)
++            .show(ui.ctx(), |ui| {
++                let icon = if self.paused { "\u{25B6}" } else { "\u{23F8}" };
++                let response = Frame::new()
++                    .fill(Color32::from_black_alpha((120.0 * visibility) as u8))
++                    .corner_radius(egui::CornerRadius::same(22))
++                    .inner_margin(egui::Margin::same(4))
++                    .show(ui, |ui| {
++                        ui.add_sized(
++                            [36.0, 36.0],
++                            Button::new(
++                                RichText::new(icon)
++                                    .size(18.0)
++                                    .color(Color32::from_white_alpha((255.0 * visibility) as u8)),
++                            )
++                            .fill(Color32::TRANSPARENT)
++                            .stroke(egui::Stroke::NONE),
++                        )
++                    })
++                    .inner
++                    .on_hover_cursor(egui::CursorIcon::Grab);
++
++                if response.is_pointer_button_down_on() {
++                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
++                }
++
++                if response.clicked() {
++                    self.paused = !self.paused;
++                }
++            });
+     }
+ 
+     fn draw_warnings_popup(&mut self, ui: &mut egui::Ui, popup_id: egui::Id) {
+@@ -344,7 +365,7 @@ impl ScenePanel {
+         self.splats_dirty = false;
+         self.frame = 0.0;
+         self.frame_count = 0;
+-        self.paused = false;
++        self.paused = true;
+         self.last_rendered_iter = 0;
+         self.warnings.clear();
+         self.seen_warning_count = 0;
+@@ -850,6 +871,10 @@ impl AppPane for ScenePanel {
+                 ..
+             } => {
+                 self.has_splats = true;
++                if *total_frames > 1 && *frame == 0 {
++                    self.frame = 0.0;
++                    self.paused = true;
++                }
+                 self.frame_count = *total_frames;
+                 process.set_scene_scale(*scene_scale);
+ 
+@@ -862,8 +887,9 @@ impl AppPane for ScenePanel {
+                         process.set_model_up(*up_axis);
+                     }
+ 
+-                    // For single-frame or still loading, keep frame at current loaded frame
+-                    if *total_frames <= 1 || *frame < *total_frames - 1 {
++                    // Multi-frame scenes start paused at frame zero. Loading later frames must
++                    // not silently move the viewer away from that initial frame.
++                    if *total_frames <= 1 {
+                         self.frame = *frame as f32;
+                     }
+                 } else {
+@@ -994,8 +1020,8 @@ impl AppPane for ScenePanel {
+         } else {
+             // Animate frame if we have a multi-frame sequence and not paused
+             if self.frame_count > 1 && !self.paused {
+-                // Advance frame by deltatime (30 fps playback)
+-                self.frame += delta_time * 30.0;
++                // Playback rate can be configured by the host scene.
++                self.frame += delta_time * process.playback_fps();
+                 // Loop back to start
+                 if self.frame >= self.frame_count as f32 {
+                     self.frame = 0.0;
+@@ -1004,8 +1030,13 @@ impl AppPane for ScenePanel {
+                 ui.ctx().request_repaint();
+             }
+ 
+-            let interactive =
+-                matches!(process.ui_mode(), UiMode::Default | UiMode::FullScreenSplat);
++            // Embedded viewers hide Brush's panels and tab chrome, but should
++            // still behave like a viewer: dragging/orbiting and zooming remain
++            // available on the host page's canvas.
++            let interactive = matches!(
++                process.ui_mode(),
++                UiMode::Default | UiMode::FullScreenSplat | UiMode::EmbeddedViewer
++            );
+ 
+             let size = ui.available_size();
+             let size = glam::uvec2(size.x.round() as u32, size.y.round() as u32);
+@@ -1064,6 +1095,7 @@ impl AppPane for ScenePanel {
+                     backbuffer.paint(
+                         rect,
+                         ui,
++                        &process.current_static_splats(),
+                         &process.current_splats(),
+                         &camera,
+                         self.frame as usize,
+diff --git a/apps/brush-app/src/ui/splat_backbuffer.rs b/apps/brush-app/src/ui/splat_backbuffer.rs
+index 54cb6a3..8fc64cf 100644
+--- a/apps/brush-app/src/ui/splat_backbuffer.rs
++++ b/apps/brush-app/src/ui/splat_backbuffer.rs
+@@ -3,12 +3,15 @@ use brush_process::slot::Slot;
+ use brush_render::{TextureMode, camera::Camera, gaussian_splats::Splats, render_splats};
+ use egui::Rect;
+ use glam::{UVec2, Vec3};
+-use std::sync::{Arc, Weak};
++use std::sync::Arc;
++#[cfg(not(target_arch = "wasm32"))]
++use std::sync::Weak;
+ 
+ use eframe::egui_wgpu::{self, CallbackTrait, wgpu};
+ 
+ #[derive(Clone)]
+ struct RenderRequest {
++    static_splats: Slot<Splats>,
+     splats: Slot<Splats>,
+     ctx: egui::Context,
+     state: LastRenderState,
+@@ -23,12 +26,24 @@ struct LastRenderState {
+     img_size: UVec2,
+ }
+ 
+-/// A rendered RGBA8 frame read back from the training device.
++/// Web frames retain the compute allocation until the UI releases it.
++#[cfg(target_arch = "wasm32")]
++struct GpuImage {
++    buffer: wgpu::Buffer,
++    offset: u64,
++    size: u64,
++    _allocation: Box<dyn std::any::Any + Send + Sync>,
++}
++
++/// A rendered RGBA8 frame (GPU-resident on web).
+ #[derive(Clone)]
+ struct Frame {
+     width: u32,
+     height: u32,
++    #[cfg(not(target_arch = "wasm32"))]
+     pixels: Arc<Vec<u8>>,
++    #[cfg(target_arch = "wasm32")]
++    gpu: Arc<GpuImage>,
+ }
+ 
+ pub struct SplatBackbuffer {
+@@ -49,11 +64,35 @@ impl SplatBackbuffer {
+                 state.target_format,
+             ));
+ 
++        let mut first_frame = true;
+         let pipe = AsyncMap::new(
+             actor,
+             async move |req: &RenderRequest| {
++                if first_frame {
++                    log::info!(
++                        "Starting first Gaussian render: frame {}, size {:?}",
++                        req.state.frame,
++                        req.state.img_size
++                    );
++                }
++                // A multi-frame source announces its final frame count as soon
++                // as the first frame arrives. Playback can therefore advance
++                // before the requested frame has finished loading. Render the
++                // newest available frame in that short window instead of
++                // terminating the render actor on an unwrap.
++                let dynamic = req
++                    .splats
++                    .get(req.state.frame)
++                    .or_else(|| req.splats.latest())
++                    .expect("a render request requires at least one loaded frame");
++                let splats = req
++                    .static_splats
++                    .latest()
++                    .map_or(dynamic.clone(), |static_prefix| {
++                        Splats::concat(&static_prefix, &dynamic)
++                    });
+                 let (image, _) = render_splats(
+-                    req.splats.get(req.state.frame).unwrap(),
++                    splats,
+                     &req.state.camera,
+                     req.state.img_size,
+                     req.state.background,
+@@ -65,18 +104,55 @@ impl SplatBackbuffer {
+                 let shape = image.shape();
+                 let (height, width) = (shape[0] as u32, shape[1] as u32);
+ 
+-                let data = image
+-                    .into_data_async()
+-                    .await
+-                    .expect("Failed to read back frame");
+-                // Materialize lazy readback here and release its GPU allocation.
+-                let pixels = data.into_bytes().to_vec();
+-
+-                Frame {
+-                    width,
+-                    height,
+-                    pixels: Arc::new(pixels),
++                #[cfg(target_arch = "wasm32")]
++                let frame = {
++                    let tensor = brush_render::burn_glue::resolve_to_cube_float(image);
++                    let resource = tensor.client
++                        .get_resource::<burn::cubecl::wgpu::WgpuServer<burn::cubecl::wgpu::AutoCompiler>>(tensor.handle)
++                        .expect("Failed to acquire GPU image buffer");
++                    // Submit compute before egui submits its draw on the shared queue.
++                    // This flush does not read pixels or wait for GPU completion.
++                    tensor
++                        .client
++                        .flush()
++                        .expect("Failed to submit Gaussian render");
++                    let raw = resource.resource();
++                    let size = u64::from(width) * u64::from(height) * 4;
++                    assert!(size <= raw.size, "GPU image allocation is too small");
++                    Frame {
++                        width,
++                        height,
++                        gpu: Arc::new(GpuImage {
++                            buffer: raw.buffer.clone(),
++                            offset: raw.offset,
++                            size,
++                            _allocation: Box::new(resource),
++                        }),
++                    }
++                };
++
++                #[cfg(not(target_arch = "wasm32"))]
++                let frame = {
++                    let data = image
++                        .into_data_async()
++                        .await
++                        .expect("Failed to read back frame");
++                    // Materialize lazy readback here and release its GPU allocation.
++                    let pixels = data.into_bytes().to_vec();
++                    Frame {
++                        width,
++                        height,
++                        pixels: Arc::new(pixels),
++                    }
++                };
++                if first_frame {
++                    log::info!(
++                        "First Gaussian render complete: {width}x{height}; gpu_resident={}",
++                        cfg!(target_arch = "wasm32")
++                    );
++                    first_frame = false;
+                 }
++                frame
+             },
+             |req: &RenderRequest| req.ctx.request_repaint(),
+         );
+@@ -88,6 +164,7 @@ impl SplatBackbuffer {
+         &self,
+         rect: Rect,
+         ui: &egui::Ui,
++        static_splats: &Slot<Splats>,
+         splats: &Slot<Splats>,
+         camera: &Camera,
+         frame: usize,
+@@ -116,6 +193,7 @@ impl SplatBackbuffer {
+ 
+         if dirty && !splats.is_empty() {
+             self.pipe.request(RenderRequest {
++                static_splats: static_splats.clone(),
+                 splats: splats.clone(),
+                 ctx: ui.ctx().clone(),
+                 state: current_state,
+@@ -145,9 +223,13 @@ pub struct SplatBackbufferResources {
+     bind_group_layout: wgpu::BindGroupLayout,
+     // The bind group remains valid until the upload buffer grows.
+     bind_group: Option<wgpu::BindGroup>,
++    #[cfg(not(target_arch = "wasm32"))]
+     upload_buffer: Option<wgpu::Buffer>,
+     // Track identity without retaining a previous frame's CPU pixel allocation.
++    #[cfg(not(target_arch = "wasm32"))]
+     uploaded_pixels: Weak<Vec<u8>>,
++    #[cfg(target_arch = "wasm32")]
++    bound_image: Option<Arc<GpuImage>>,
+ }
+ 
+ impl SplatBackbufferResources {
+@@ -233,11 +315,16 @@ impl SplatBackbufferResources {
+             uniform_buffer,
+             bind_group_layout,
+             bind_group: None,
++            #[cfg(not(target_arch = "wasm32"))]
+             upload_buffer: None,
++            #[cfg(not(target_arch = "wasm32"))]
+             uploaded_pixels: Weak::new(),
++            #[cfg(target_arch = "wasm32")]
++            bound_image: None,
+         }
+     }
+ 
++    #[cfg(not(target_arch = "wasm32"))]
+     fn reserve_upload_buffer(&mut self, device: &wgpu::Device, size: u64) {
+         let fits = self
+             .upload_buffer
+@@ -293,10 +380,20 @@ impl CallbackTrait for SplatBackbufferPainter {
+ 
+         // Repaints can reuse a frame. Weak identity doesn't retain its pixels
+         // and cannot match a new allocation at a recycled address.
++        #[cfg(not(target_arch = "wasm32"))]
+         let pixels = Arc::downgrade(&self.frame.pixels);
++        #[cfg(not(target_arch = "wasm32"))]
+         if res.uploaded_pixels.ptr_eq(&pixels) {
+             return Vec::new();
+         }
++        #[cfg(target_arch = "wasm32")]
++        if res
++            .bound_image
++            .as_ref()
++            .is_some_and(|image| Arc::ptr_eq(image, &self.frame.gpu))
++        {
++            return Vec::new();
++        }
+ 
+         // Update uniform buffer with image dimensions
+         queue.write_buffer(
+@@ -308,11 +405,37 @@ impl CallbackTrait for SplatBackbufferPainter {
+             }]),
+         );
+ 
+-        res.reserve_upload_buffer(device, self.frame.pixels.len() as u64);
+-        let img_buffer = res.upload_buffer.as_ref().expect("just reserved");
+-        queue.write_buffer(img_buffer, 0, &self.frame.pixels);
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            res.reserve_upload_buffer(device, self.frame.pixels.len() as u64);
++            let img_buffer = res.upload_buffer.as_ref().expect("just reserved");
++            queue.write_buffer(img_buffer, 0, &self.frame.pixels);
+ 
+-        res.uploaded_pixels = pixels;
++            res.uploaded_pixels = pixels;
++        }
++        #[cfg(target_arch = "wasm32")]
++        {
++            let image = &self.frame.gpu;
++            res.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("Gaussian GPU-resident image"),
++                layout: &res.bind_group_layout,
++                entries: &[
++                    wgpu::BindGroupEntry {
++                        binding: 0,
++                        resource: res.uniform_buffer.as_entire_binding(),
++                    },
++                    wgpu::BindGroupEntry {
++                        binding: 1,
++                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
++                            buffer: &image.buffer,
++                            offset: image.offset,
++                            size: std::num::NonZeroU64::new(image.size),
++                        }),
++                    },
++                ],
++            }));
++            res.bound_image = Some(image.clone());
++        }
+         Vec::new()
+     }
+ 
+diff --git a/apps/brush-app/src/ui/ui_process.rs b/apps/brush-app/src/ui/ui_process.rs
+index e09eb08..4d6159a 100644
+--- a/apps/brush-app/src/ui/ui_process.rs
++++ b/apps/brush-app/src/ui/ui_process.rs
+@@ -18,6 +18,7 @@ enum ControlMessage {
+ struct ProcessHandle {
+     messages: mpsc::UnboundedReceiver<anyhow::Result<ProcessMessage>>,
+     control: mpsc::UnboundedSender<ControlMessage>,
++    static_splat_view: Slot<Splats>,
+     splat_view: Slot<Splats>,
+     device: brush_process::ProcessDevice,
+ }
+@@ -28,7 +29,7 @@ struct ProcessHandle {
+ /// Mixing a sync lock and async code is asking for trouble, but there's no other good way in egui currently.
+ /// The "precondition" to avoid deadlocks, is to only holds locks _within the trait functions_. As long as you don't ever hold them
+ /// over an await point, things shouldn't be able to deadlock.
+-pub struct UiProcess(RwLock<UiProcessInner>);
++pub struct UiProcess(RwLock<UiProcessInner>, Option<brush_process::ProcessDevice>);
+ 
+ #[derive(Debug, Clone, Copy)]
+ pub enum BackgroundStyle {
+@@ -47,7 +48,18 @@ pub struct TexHandle {
+ impl UiProcess {
+     pub fn new(ui_ctx: egui::Context) -> Self {
+         let actor = Actor::new("ui-process");
+-        Self(RwLock::new(UiProcessInner::new(ui_ctx, actor)))
++        Self(RwLock::new(UiProcessInner::new(ui_ctx, actor)), None)
++    }
++
++    #[cfg(target_arch = "wasm32")]
++    pub fn with_device(ui_ctx: egui::Context, device: brush_process::ProcessDevice) -> Self {
++        let mut process = Self::new(ui_ctx);
++        process.1 = Some(device);
++        process
++    }
++
++    pub fn compute_device(&self) -> brush_process::ProcessDevice {
++        self.1.clone().unwrap_or_else(brush_process::default_device)
+     }
+ 
+     fn read(&self) -> std::sync::RwLockReadGuard<'_, UiProcessInner> {
+@@ -74,6 +86,13 @@ impl UiProcess {
+             .map_or(Slot::default(), |s| s.splat_view.clone())
+     }
+ 
++    pub(crate) fn current_static_splats(&self) -> Slot<Splats> {
++        self.read()
++            .process_handle
++            .as_ref()
++            .map_or(Slot::default(), |s| s.static_splat_view.clone())
++    }
++
+     pub(crate) fn device_memory_usage(&self) -> Option<burn::tensor::MemoryPoolUsage> {
+         self.read()
+             .process_handle
+@@ -106,6 +125,91 @@ impl UiProcess {
+         cam
+     }
+ 
++    pub fn camera_snapshot(&self) -> String {
++        let inner = self.read();
++        let controls = &inner.controls;
++        serde_json::json!({
++            "position": controls.position.to_array(),
++            "rotation_xyzw": controls.rotation.to_array(),
++            "fov_x_radians": inner.camera.fov_x,
++            "fov_y_radians": inner.camera.fov_y,
++            "focus_distance": controls.focus_distance,
++            "orbit_up": controls.orbit_up.map(|up| up.to_array()),
++            "model_local_to_world": controls.model_local_to_world.to_cols_array(),
++        })
++        .to_string()
++    }
++
++    pub fn loading_status_json(&self) -> String {
++        let inner = self.read();
++        let (backgrounds, frames) = inner
++            .process_handle
++            .as_ref()
++            .map_or((0, 0), |p| (p.static_splat_view.len(), p.splat_view.len()));
++        serde_json::json!({
++            "backgrounds": backgrounds,
++            "frames": frames,
++            "complete": inner.load_complete,
++            "error": inner.load_error,
++        })
++        .to_string()
++    }
++
++    pub fn restore_camera_snapshot(&self, json: &str) -> Result<(), String> {
++        #[derive(serde::Deserialize)]
++        struct Snapshot {
++            position: [f32; 3],
++            rotation_xyzw: [f32; 4],
++            model_local_to_world: [f32; 12],
++            fov_x_radians: f64,
++            fov_y_radians: f64,
++            focus_distance: f32,
++            #[serde(default)]
++            orbit_up: Option<[f32; 3]>,
++        }
++        let snapshot: Snapshot = serde_json::from_str(json).map_err(|e| e.to_string())?;
++        let position = Vec3::from_array(snapshot.position);
++        let rotation = Quat::from_array(snapshot.rotation_xyzw);
++        let model = Affine3A::from_cols_array(&snapshot.model_local_to_world);
++        let orbit_up = snapshot.orbit_up.map(Vec3::from_array);
++        if orbit_up.is_some_and(|up| !up.is_finite() || up.length_squared() < 1e-8) {
++            return Err("Invalid orbit up axis".to_owned());
++        }
++        if !position.is_finite()
++            || !rotation.is_finite()
++            || rotation.length_squared() < 1e-8
++            || !model.is_finite()
++            || model.matrix3.determinant().abs() < 1e-8
++            || !snapshot.focus_distance.is_finite()
++            || snapshot.focus_distance <= 0.0
++            || !snapshot.fov_x_radians.is_finite()
++            || !snapshot.fov_y_radians.is_finite()
++            || !(0.0..std::f64::consts::PI).contains(&snapshot.fov_x_radians)
++            || !(0.0..std::f64::consts::PI).contains(&snapshot.fov_y_radians)
++        {
++            return Err("Invalid camera parameters".to_owned());
++        }
++        let mut inner = self.write();
++        inner.set_camera_transform(position, rotation.normalize());
++        inner.controls.model_local_to_world = model;
++        inner.controls.focus_distance = snapshot.focus_distance;
++        inner.controls.orbit_up = orbit_up.map(|up| up.normalize());
++        inner.camera.fov_x = snapshot.fov_x_radians;
++        inner.camera.fov_y = snapshot.fov_y_radians;
++        inner.repaint();
++        Ok(())
++    }
++
++    pub fn playback_fps(&self) -> f32 {
++        self.read().playback_fps
++    }
++
++    pub fn set_playback_fps(&self, fps: f32) {
++        if fps.is_finite() && fps > 0.0 {
++            self.write().playback_fps = fps.clamp(1.0, 60.0);
++        }
++    }
++
+     pub fn set_train_paused(&self, paused: bool) {
+         self.write().train_paused = paused;
+         if let Some(process) = self.read().process_handle.as_ref() {
+@@ -260,6 +364,7 @@ impl UiProcess {
+         self.write().process_handle = Some(ProcessHandle {
+             messages: receiver,
+             control: train_sender,
++            static_splat_view: process.static_splat_view,
+             splat_view: process.splat_view,
+             device: process.device,
+         });
+@@ -284,13 +389,15 @@ impl UiProcess {
+                 }
+                 Ok(ProcessMessage::DoneLoading) => {
+                     inner.is_loading = false;
++                    inner.load_complete = true;
+                 }
+                 Ok(ProcessMessage::TrainMessage(
+                     brush_process::message::TrainMessage::TrainStep { iter, .. },
+                 )) => {
+                     inner.train_iter = *iter;
+                 }
+-                Err(_) => {
++                Err(error) => {
++                    inner.load_error = Some(format!("{error:#}"));
+                     inner.is_loading = false;
+                     inner.is_training = false;
+                 }
+@@ -343,6 +450,9 @@ struct UiProcessInner {
+     process_handle: Option<ProcessHandle>,
+     ui_mode: UiMode,
+     background_style: BackgroundStyle,
++    playback_fps: f32,
++    load_complete: bool,
++    load_error: Option<String>,
+     train_paused: bool,
+     train_iter: u32,
+     reset_layout_requested: bool,
+@@ -377,6 +487,9 @@ impl UiProcessInner {
+             process_handle: None,
+             ui_mode: UiMode::Default,
+             background_style: BackgroundStyle::Black,
++            playback_fps: 30.0,
++            load_complete: false,
++            load_error: None,
+             train_paused: false,
+             reset_layout_requested: false,
+             session_reset_requested: false,
+diff --git a/apps/brush-app/src/wasm.rs b/apps/brush-app/src/wasm.rs
+index e5a614c..fab18e3 100644
+--- a/apps/brush-app/src/wasm.rs
++++ b/apps/brush-app/src/wasm.rs
+@@ -1,5 +1,5 @@
+ use brush_process::DataSource;
+-use brush_process::create_process;
++use brush_process::create_process_with_device;
+ use glam::{EulerRot, Quat, Vec3};
+ use wasm_bindgen::prelude::*;
+ 
+@@ -76,7 +76,6 @@ impl EmbeddedApp {
+     /// Installs a panic hook, then returns.
+     #[wasm_bindgen(constructor)]
+     pub fn new() -> Self {
+-        #[cfg(debug_assertions)]
+         crate::ui::log_panel::install_global_logger(
+             Box::new(crate::ui::log_panel::ConsoleLogger),
+             log::LevelFilter::Info,
+@@ -94,11 +93,23 @@ impl EmbeddedApp {
+         &self,
+         canvas: web_sys::HtmlCanvasElement,
+     ) -> Result<(), wasm_bindgen::JsValue> {
+-        brush_process::burn_init_setup().await;
++        // UI and Gaussian compute must own the same WebGPU device/queue.
++        let mut options = eframe::WebOptions::default();
++        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
++        {
++            setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
++                required_features: adapter
++                    .features()
++                    .difference(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
++                required_limits: adapter.limits(),
++                memory_hints: wgpu::MemoryHints::MemoryUsage,
++                ..Default::default()
++            });
++        }
+         self.runner
+             .start(
+                 canvas,
+-                eframe::WebOptions::default(),
++                options,
+                 Box::new(|cc| Ok(Box::new(App::new(cc, None)))),
+             )
+             .await
+@@ -109,8 +120,9 @@ impl EmbeddedApp {
+     #[wasm_bindgen]
+     pub fn load_url(&self, url: &str) {
+         if let Some(app) = self.runner.app_mut::<App>() {
+-            app.context().connect_to_process(create_process(
++            app.context().connect_to_process(create_process_with_device(
+                 DataSource::Url(url.to_owned()),
++                app.context().compute_device(),
+                 async move |init| Some(init),
+             ));
+         }
+@@ -130,6 +142,49 @@ impl EmbeddedApp {
+         }
+     }
+ 
++    #[wasm_bindgen]
++    pub fn get_camera_json(&self) -> String {
++        self.runner
++            .app_mut::<App>()
++            .map(|app| app.context().camera_snapshot())
++            .unwrap_or_else(|| "null".to_owned())
++    }
++
++    #[wasm_bindgen]
++    pub fn get_loading_status_json(&self) -> String {
++        self.runner
++            .app_mut::<App>()
++            .map(|app| app.context().loading_status_json())
++            .unwrap_or_else(|| "null".to_owned())
++    }
++
++    #[wasm_bindgen]
++    pub fn set_camera_json(&self, json: &str) -> Result<(), JsValue> {
++        let app = self
++            .runner
++            .app_mut::<App>()
++            .ok_or_else(|| JsValue::from_str("Viewer not started"))?;
++        app.context()
++            .restore_camera_snapshot(json)
++            .map_err(|e| JsValue::from_str(&e))
++    }
++
++    #[wasm_bindgen]
++    pub fn set_playback_fps(&self, fps: f32) {
++        if let Some(app) = self.runner.app_mut::<App>() {
++            app.context().set_playback_fps(fps);
++        }
++    }
++
++    #[wasm_bindgen]
++    pub fn set_background_rgb(&self, r: f32, g: f32, b: f32) {
++        if let Some(app) = self.runner.app_mut::<App>() {
++            let mut settings = app.context().get_cam_settings();
++            settings.background = Some(Vec3::new(r, g, b));
++            app.context().set_cam_settings(&settings);
++        }
++    }
++
+     #[wasm_bindgen]
+     pub fn set_cam_transform(&self, position: ThreeVector3, rotation_euler: ThreeVector3) {
+         if let Some(app) = self.runner.app_mut::<App>() {
+diff --git a/apps/brush-js/src/lib.rs b/apps/brush-js/src/lib.rs
+index 4ef4cd9..5e56e3d 100644
+--- a/apps/brush-js/src/lib.rs
++++ b/apps/brush-js/src/lib.rs
+@@ -311,6 +311,7 @@ impl BrushApp {
+ 
+         Training {
+             stream: Mutex::new(process.stream),
++            static_splat_view: process.static_splat_view,
+             splat_view: process.splat_view,
+         }
+     }
+@@ -321,6 +322,7 @@ impl BrushApp {
+ #[wasm_bindgen]
+ pub struct Training {
+     stream: Mutex<Pin<Box<dyn ProcessStream>>>,
++    static_splat_view: Slot<Splats>,
+     splat_view: Slot<Splats>,
+ }
+ 
+@@ -371,7 +373,15 @@ impl Training {
+     /// produced yet.
+     #[wasm_bindgen(js_name = currentSplats)]
+     pub fn current_splats(&self) -> Option<BrushSplats> {
+-        self.splat_view.latest().map(|inner| BrushSplats { inner })
++        self.splat_view.latest().map(|dynamic| {
++            let inner = self
++                .static_splat_view
++                .latest()
++                .map_or(dynamic.clone(), |static_prefix| {
++                    Splats::concat(&static_prefix, &dynamic)
++                });
++            BrushSplats { inner }
++        })
+     }
+ }
+ 
+diff --git a/crates/brush-process/src/lib.rs b/crates/brush-process/src/lib.rs
+index 821c9d9..4035e31 100644
+--- a/crates/brush-process/src/lib.rs
++++ b/crates/brush-process/src/lib.rs
+@@ -30,7 +30,8 @@ use anyhow::Error;
+ use async_fn_stream::{TryStreamEmitter, try_fn_stream};
+ use brush_render::gaussian_splats::{SplatRenderMode, Splats};
+ use brush_train::train::{BOUND_PERCENTILE, get_splat_bounds};
+-use brush_vfs::SendNotWasm;
++use brush_vfs::{BrushVfs, SendNotWasm};
++use std::path::PathBuf;
+ use tokio_stream::{Stream, StreamExt};
+ 
+ fn burn_options() -> RuntimeOptions {
+@@ -75,6 +76,10 @@ impl<T> ProcessStream for T where T: Stream<Item = Result<ProcessMessage, Error>
+ 
+ pub struct RunningProcess {
+     pub stream: Pin<Box<dyn ProcessStream>>,
++    /// A single static prefix shared by all frames, when the source uses the
++    /// `background.ply` + `foreground/*.ply` layout.
++    pub static_splat_view: Slot<Splats>,
++    /// Full frames for regular sources, or dynamic suffixes for split sources.
+     pub splat_view: Slot<Splats>,
+     pub device: ProcessDevice,
+ }
+@@ -109,13 +114,23 @@ pub fn create_process_with_device<
+     config_fn: Fun,
+ ) -> RunningProcess {
+     let (splat_tx, splat_view) = crate::slot::channel();
++    let (static_splat_tx, static_splat_view) = crate::slot::channel();
+     let process_device = device.clone();
+     let stream = try_fn_stream(|emitter| async move {
+-        run_process(source, config_fn, &emitter, splat_tx, &process_device).await
++        run_process(
++            source,
++            config_fn,
++            &emitter,
++            splat_tx,
++            static_splat_tx,
++            &process_device,
++        )
++        .await
+     });
+ 
+     RunningProcess {
+         stream: Box::pin(stream),
++        static_splat_view,
+         splat_view,
+         device,
+     }
+@@ -129,6 +144,7 @@ async fn run_process<
+     config_fn: Fun,
+     emitter: &Emitter,
+     splat_view: SlotSender<Splats>,
++    static_splat_view: SlotSender<Splats>,
+     device: &ProcessDevice,
+ ) -> Result<(), Error> {
+     log::info!("Starting process with source {source:?}");
+@@ -149,7 +165,8 @@ async fn run_process<
+         ply_count
+     );
+ 
+-    let is_training = vfs_counts != ply_count;
++    let static_dynamic_paths = find_static_dynamic_paths(&vfs)?;
++    let is_training = static_dynamic_paths.is_none() && vfs_counts != ply_count;
+ 
+     // Emit source info - just the display name
+     let paths: Vec<_> = vfs.file_paths().collect();
+@@ -183,7 +200,85 @@ async fn run_process<
+         })
+         .await;
+ 
+-    if !is_training {
++    if let Some((background_path, foreground_paths)) = static_dynamic_paths {
++        log::info!(
++            "Loading static/dynamic source: {} background and {} foreground frames",
++            background_path.display(),
++            foreground_paths.len()
++        );
++        splat_view.clear();
++        static_splat_view.clear();
++
++        let background_message =
++            brush_serde::load_splat_from_ply(vfs.reader_at_path(&background_path).await?, None)
++                .await?;
++        let background_mode = background_message
++            .meta
++            .render_mode
++            .unwrap_or(SplatRenderMode::Default);
++        let background_up_axis = background_message.meta.up_axis;
++        let background = background_message.data.into_splats(device, background_mode);
++        let background_count = background.num_splats();
++        let background_sh_degree = background.sh_degree();
++        static_splat_view.set(0, background.clone());
++
++        let total_frames = foreground_paths.len() as u32;
++        let mut scene_scale = None;
++        for (frame, path) in foreground_paths.iter().enumerate() {
++            log::info!("Loading dynamic suffix {}", path.display());
++            let message =
++                brush_serde::load_splat_from_ply(vfs.reader_at_path(path).await?, None).await?;
++            let mode = message.meta.render_mode.unwrap_or(SplatRenderMode::Default);
++            if mode != background_mode {
++                return Err(anyhow::anyhow!(
++                    "Render mode mismatch between {} and {}",
++                    background_path.display(),
++                    path.display()
++                ));
++            }
++            let foreground = message.data.into_splats(device, mode);
++            if foreground.sh_degree() != background_sh_degree {
++                return Err(anyhow::anyhow!(
++                    "SH degree mismatch between {} (degree {}) and {} (degree {})",
++                    background_path.display(),
++                    background_sh_degree,
++                    path.display(),
++                    foreground.sh_degree()
++                ));
++            }
++            let num_splats = background_count + foreground.num_splats();
++            let sh_degree = foreground.sh_degree();
++            let current_scene_scale = match scene_scale {
++                Some(scene_scale) => scene_scale,
++                None => {
++                    let value = get_splat_bounds(
++                        Splats::concat(&background, &foreground),
++                        BOUND_PERCENTILE,
++                    )
++                    .await
++                    .median_size();
++                    scene_scale = Some(value);
++                    value
++                }
++            };
++            splat_view.set(frame, foreground);
++            device.memory_cleanup();
++
++            emitter
++                .emit(ProcessMessage::SplatsUpdated {
++                    up_axis: message.meta.up_axis.or(background_up_axis),
++                    frame: frame as u32,
++                    total_frames,
++                    num_splats,
++                    sh_degree,
++                    scene_scale: current_scene_scale,
++                })
++                .await;
++        }
++
++        emitter.emit(ProcessMessage::DoneLoading).await;
++    } else if !is_training {
++        static_splat_view.clear();
+         let mut paths: Vec<_> = vfs.file_paths().collect();
+         alphanumeric_sort::sort_path_slice(&mut paths);
+         let total_frames = paths.len() as u32;
+@@ -248,3 +343,86 @@ async fn run_process<
+ 
+     Ok(())
+ }
++
++/// Detect a split scene rooted at `background.ply` with numbered foreground
++/// frames below `foreground/`. A containing directory inside a ZIP is allowed.
++fn find_static_dynamic_paths(vfs: &BrushVfs) -> Result<Option<(PathBuf, Vec<PathBuf>)>, Error> {
++    let paths: Vec<_> = vfs.files_with_extension("ply").collect();
++    let backgrounds: Vec<_> = paths
++        .iter()
++        .filter(|path| {
++            path.file_name()
++                .and_then(|name| name.to_str())
++                .is_some_and(|name| name.eq_ignore_ascii_case("background.ply"))
++        })
++        .cloned()
++        .collect();
++
++    if backgrounds.is_empty() {
++        return Ok(None);
++    }
++    if backgrounds.len() != 1 {
++        return Err(anyhow::anyhow!(
++            "Static/dynamic source must contain exactly one background.ply; found {}",
++            backgrounds.len()
++        ));
++    }
++
++    let background = backgrounds.into_iter().next().unwrap();
++    let foreground_dir = background.parent().map_or_else(
++        || PathBuf::from("foreground"),
++        |parent| parent.join("foreground"),
++    );
++    let foreground_key = foreground_dir
++        .to_string_lossy()
++        .replace('\\', "/")
++        .to_lowercase();
++    let mut foregrounds: Vec<_> = paths
++        .into_iter()
++        .filter(|path| {
++            let key = path.to_string_lossy().replace('\\', "/").to_lowercase();
++            key.starts_with(&format!("{foreground_key}/"))
++        })
++        .collect();
++    alphanumeric_sort::sort_path_slice(&mut foregrounds);
++
++    if foregrounds.is_empty() {
++        return Err(anyhow::anyhow!(
++            "Found {}, but no PLY frames below {}",
++            background.display(),
++            foreground_dir.display()
++        ));
++    }
++
++    Ok(Some((background, foregrounds)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn detects_and_naturally_sorts_static_dynamic_layout() {
++        let vfs = BrushVfs::create_test_vfs(vec![
++            "apple/foreground/0010.ply".into(),
++            "apple/background.ply".into(),
++            "apple/foreground/0004.ply".into(),
++            "apple/notes.txt".into(),
++        ]);
++        let (background, foregrounds) = find_static_dynamic_paths(&vfs).unwrap().unwrap();
++        assert_eq!(background, PathBuf::from("apple/background.ply"));
++        assert_eq!(
++            foregrounds,
++            vec![
++                PathBuf::from("apple/foreground/0004.ply"),
++                PathBuf::from("apple/foreground/0010.ply")
++            ]
++        );
++    }
++
++    #[test]
++    fn regular_ply_sequence_is_not_split() {
++        let vfs = BrushVfs::create_test_vfs(vec!["0001.ply".into(), "0002.ply".into()]);
++        assert!(find_static_dynamic_paths(&vfs).unwrap().is_none());
++    }
++}
+diff --git a/crates/brush-render/src/gaussian_splats.rs b/crates/brush-render/src/gaussian_splats.rs
+index 6a6b70d..887a574 100644
+--- a/crates/brush-render/src/gaussian_splats.rs
++++ b/crates/brush-render/src/gaussian_splats.rs
+@@ -120,6 +120,49 @@ pub fn fold_min_scale(
+ }
+ 
+ impl Splats {
++    /// Concatenate a static prefix and a dynamic suffix into one renderable
++    /// splat set. The inputs keep their own GPU storage; only the returned
++    /// value is materialized for the current render.
++    pub fn concat(prefix: &Self, suffix: &Self) -> Self {
++        assert_eq!(
++            prefix.render_mip, suffix.render_mip,
++            "Cannot concatenate splats with different render modes"
++        );
++        assert_eq!(
++            prefix.sh_coeffs.dims()[1..],
++            suffix.sh_coeffs.dims()[1..],
++            "Cannot concatenate splats with different SH layouts"
++        );
++
++        let min_scale = match (&prefix.min_scale, &suffix.min_scale) {
++            (None, None) => None,
++            (Some(prefix), Some(suffix)) => {
++                Some(Tensor::cat(vec![prefix.clone(), suffix.clone()], 0))
++            }
++            _ => panic!("Cannot concatenate splats when only one side has a min-scale floor"),
++        };
++
++        Self {
++            transforms: trainable_param(
++                ParamId::new(),
++                Tensor::cat(vec![prefix.transforms.val(), suffix.transforms.val()], 0),
++            ),
++            sh_coeffs: trainable_param(
++                ParamId::new(),
++                Tensor::cat(vec![prefix.sh_coeffs.val(), suffix.sh_coeffs.val()], 0),
++            ),
++            raw_opacities: trainable_param(
++                ParamId::new(),
++                Tensor::cat(
++                    vec![prefix.raw_opacities.val(), suffix.raw_opacities.val()],
++                    0,
++                ),
++            ),
++            render_mip: prefix.render_mip,
++            min_scale,
++        }
++    }
++
+     pub fn from_raw(
+         pos_data: Vec<f32>,
+         rot_data: Vec<f32>,
+diff --git a/crates/brush-vfs/Cargo.toml b/crates/brush-vfs/Cargo.toml
+index d4adee8..72ca4c9 100644
+--- a/crates/brush-vfs/Cargo.toml
++++ b/crates/brush-vfs/Cargo.toml
+@@ -11,6 +11,7 @@ rrfd.path = "../rrfd"
+ thiserror.workspace = true
+ async_zip.workspace = true
+ serde.workspace = true
++serde_json.workspace = true
+ log.workspace = true
+ 
+ tokio-stream.workspace = true
+@@ -30,6 +31,7 @@ web-sys = { workspace = true, features = [
+     "Headers",
+     "File",
+     "ReadableStream",
++    "Url",
+ ] }
+ 
+ tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+diff --git a/crates/brush-vfs/src/data_source.rs b/crates/brush-vfs/src/data_source.rs
+index 599c03f..5f42da7 100644
+--- a/crates/brush-vfs/src/data_source.rs
++++ b/crates/brush-vfs/src/data_source.rs
+@@ -160,6 +160,13 @@ impl DataSource {
+         #[cfg(target_family = "wasm")]
+         {
+             use tokio_util::compat::FuturesAsyncReadCompatExt;
++            if url
++                .split(['?', '#'])
++                .next()
++                .is_some_and(|path| path.ends_with(".json"))
++            {
++                return Ok(Arc::new(BrushVfs::from_remote_manifest(&url).await?));
++            }
+             use wasm_streams::ReadableStream;
+             use web_sys::wasm_bindgen::JsCast;
+             use web_sys::{Request, RequestInit, RequestMode, Response};
+@@ -222,3 +229,29 @@ impl DataSource {
+         }
+     }
+ }
++
++/// Native browser body reads with explicit completion diagnostics.
++#[cfg(target_family = "wasm")]
++pub(crate) async fn fetch_bytes(url: &str) -> std::io::Result<Vec<u8>> {
++    use wasm_bindgen::JsCast;
++    use wasm_bindgen_futures::JsFuture;
++    let js_error = |e| std::io::Error::other(format!("Fetch {url}: {e:?}"));
++    log::info!("Fetching {url}");
++    let window = web_sys::window().ok_or_else(|| std::io::Error::other("No window"))?;
++    let response = JsFuture::from(window.fetch_with_str(url))
++        .await
++        .map_err(js_error)?;
++    let response: web_sys::Response = response.dyn_into().map_err(js_error)?;
++    if !response.ok() {
++        return Err(std::io::Error::other(format!(
++            "HTTP {} for {url}",
++            response.status()
++        )));
++    }
++    let buffer = JsFuture::from(response.array_buffer().map_err(js_error)?)
++        .await
++        .map_err(js_error)?;
++    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
++    log::info!("Downloaded {} bytes: {url}", bytes.len());
++    Ok(bytes)
++}
+diff --git a/crates/brush-vfs/src/lib.rs b/crates/brush-vfs/src/lib.rs
+index c6f2e2c..fd46ebe 100644
+--- a/crates/brush-vfs/src/lib.rs
++++ b/crates/brush-vfs/src/lib.rs
+@@ -65,7 +65,20 @@ impl PathKey {
+ 
+ async fn read_at_most<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> io::Result<Vec<u8>> {
+     let mut buffer = vec![0; limit];
+-    let bytes_read = reader.read(&mut buffer).await?;
++    let mut bytes_read = 0;
++
++    // A streaming reader may legally return fewer bytes than requested even
++    // when more data is coming. In particular, browser ReadableStreams can
++    // split the leading `PK` ZIP signature across reads. Keep reading until
++    // the peek buffer is full or the stream actually ends.
++    while bytes_read < limit {
++        let read = reader.read(&mut buffer[bytes_read..]).await?;
++        if read == 0 {
++            break;
++        }
++        bytes_read += read;
++    }
++
+     buffer.truncate(bytes_read);
+     Ok(buffer)
+ }
+@@ -97,6 +110,9 @@ where
+ }
+ 
+ enum VfsContainer {
++    /// Fetch files only as their frames are requested.
++    #[cfg(target_family = "wasm")]
++    Remote { urls: HashMap<PathBuf, String> },
+     /// Raw data stored in memory (from zip files)
+     InMemory {
+         entries: HashMap<PathBuf, Arc<Vec<u8>>>,
+@@ -116,6 +132,8 @@ enum VfsContainer {
+ impl Debug for VfsContainer {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
++            #[cfg(target_family = "wasm")]
++            Self::Remote { .. } => f.debug_struct("Remote").finish(),
+             Self::InMemory { .. } => f.debug_struct("InMemory").finish(),
+             Self::Streaming { .. } => f.debug_struct("Streaming").finish(),
+             Self::Directory { .. } => f.debug_struct("Directory").finish(),
+@@ -154,6 +172,29 @@ pub enum VfsConstructError {
+ }
+ 
+ impl BrushVfs {
++    #[cfg(target_family = "wasm")]
++    pub async fn from_remote_manifest(url: &str) -> io::Result<Self> {
++        #[derive(serde::Deserialize)]
++        struct Manifest {
++            files: Vec<String>,
++        }
++        let bytes = data_source::fetch_bytes(url).await?;
++        let manifest: Manifest = serde_json::from_slice(&bytes)
++            .map_err(|e| Error::new(io::ErrorKind::InvalidData, e))?;
++        let mut urls = HashMap::new();
++        for file in manifest.files {
++            let path = PathBuf::from(&file);
++            let resolved = web_sys::Url::new_with_base(&file, url)
++                .map_err(|e| Error::other(format!("Invalid manifest URL: {e:?}")))?;
++            urls.insert(path, resolved.href());
++        }
++        let paths = urls.keys().cloned().collect::<Vec<_>>();
++        Ok(Self {
++            lookup: lookup_from_paths(&paths),
++            container: VfsContainer::Remote { urls },
++        })
++    }
++
+     pub fn file_count(&self) -> usize {
+         self.lookup.len()
+     }
+@@ -331,6 +372,12 @@ impl BrushVfs {
+         })?;
+ 
+         match &self.container {
++            #[cfg(target_family = "wasm")]
++            VfsContainer::Remote { urls } => {
++                let url = urls.get(path).expect("remote lookup must contain path");
++                let bytes = data_source::fetch_bytes(url).await?;
++                Ok(Box::new(Cursor::new(bytes)))
++            }
+             VfsContainer::InMemory { entries } => {
+                 let data = entries.get(path).expect("Unreachable").clone();
+                 let reader: Box<dyn DynRead> = Box::new(Cursor::new(ArcVec(data)));
+@@ -419,6 +466,8 @@ impl BrushVfs {
+ 
+     pub fn base_path(&self) -> Option<PathBuf> {
+         match &self.container {
++            #[cfg(target_family = "wasm")]
++            VfsContainer::Remote { .. } => None,
+             VfsContainer::InMemory { .. } => None,
+             VfsContainer::Streaming { .. } => None,
+             #[cfg(not(target_family = "wasm"))]

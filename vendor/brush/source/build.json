@@ -1,0 +1,10 @@
+{
+  "upstream": "https://github.com/ArthurBrussee/brush",
+  "revision": "d43bd1e6b232c4d85112bdf7ad1c317b3973915e",
+  "patch": "local-changes.patch",
+  "license": "Apache-2.0",
+  "modified": true,
+  "changes": "Static/dynamic scenes, embedded UI, camera controls, loading status and GPU-resident web display.",
+  "build_command": "wasm-pack build apps/brush-app --release --target web --no-opt --out-dir pkg --out-name brush_app",
+  "wasm_pack_version": "0.13.1"
+}
